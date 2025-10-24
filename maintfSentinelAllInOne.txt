@@ -326,6 +326,406 @@ let domains = dynamic(["incomeupdate.com","zupertech.com","databasegalore.com","
     )
     QUERY
 }
+
+resource "azurerm_sentinel_alert_rule_scheduled" "Server_Beaconing_NewRare_Periodicity" {
+  name                       = "Server_Beaconing_NewRare_Periodicity"
+  display_name               = "Server beaconing (tight): New & Rare egress + Periodicity + Uniform-rate"
+  description                = "Detects multi-engine server beaconing by combining new/rare egress with event-level periodicity and aggregated uniform-rate, with port/process correlation, process reputation, device criticality, allowlists, and alert metadata."
+  severity                   = "High"
+  enabled                    = true
+  log_analytics_workspace_id = azurerm_log_analytics_solution.Log_Analytics_Solution_SecurityInsights.workspace_resource_id
+
+  // Run hourly across the full 14d lookback used in the KQL
+  query_frequency            = "PT1H"
+  query_period               = "P14D"
+  trigger_operator           = "GreaterThan"
+  trigger_threshold          = 0
+  tactics                    = ["CommandAndControl", "Exfiltration"]
+
+  query = <<QUERY
+// ============================================================================
+// Multi-engine server beaconing (tight): New & Rare egress + Periodicity (events)
+// + Uniform-rate (AggregatedReport) with port & process correlation,
+// + Process reputation + device criticality, allowlists, and alert metadata.
+// ============================================================================
+
+// -------------------- Tunables ----------------------------------------------
+let lookback                   = 14d;     // server & baseline window
+let firstSeenWindow            = 1d;      // "new destination" horizon
+let prevalenceWindow           = 5d;      // org-wide IP prevalence
+let ThirdPartyServerThreshold  = 10;      // < N servers => "rare vendor"
+let RareIPMaxDevices           = 6;       // org devices talking to IP < N
+let CommonWebPorts             = dynamic([80,443,8080,8443,53]);
+
+// Event-level beaconing
+let beaconStart                = 1d;
+let beaconEndOffset            = 1s;
+let JitterThresholdPct         = 50;
+let TotalEventsThresholdMin    = 15;
+let TimeDeltaThresholdMin      = 0.001s;
+let OutlierThresholdMax        = 2;
+let OutlierCountMax            = 3;
+let CompromisedDeviceCountMax  = 10;
+
+// AggregatedReport beaconing
+let aggLookback                = 3d;
+let MinAvgPerHour              = 45;      // ~1/min
+let AggInlierStrengthPerDay    = 4;       // ≥4 inlier hours per day
+
+// Reputation / allowlists / criticality
+let AllowedVendors             = dynamic(["Microsoft Corporation","YourOrg"]); // InitiatingProcessVersionInfoCompanyName
+let AllowedPublishers          = dynamic(["Microsoft Corporation","YourOrg"]); // signer/publisher
+let AllowedDestIPs             = dynamic([]);                                  // e.g., ["1.2.3.4"]
+let AllowedDomainsRegex        = dynamic([]);                                  // e.g., [@"(^|\.)trusted-saas\.com$"]
+let CriticalityBoostTags       = dynamic(["domaincontroller","tier0","hvip"]); // DeviceInfo.Tags contains any -> boost
+
+// ----------------------------------------------------------------------------
+// Server set (non-workstations, non-macOS)  -> table(DeviceName)
+let server_list =
+    DeviceInfo
+    | where Timestamp > ago(lookback)
+    | where isnotempty(OSPlatform)
+    | where DeviceType <> "Workstation" and OSPlatform <> "macOS"
+    | summarize by DeviceName;
+
+// Optional device criticality (tags -> High/Medium/Normal) — guard missing column
+let DeviceCriticality =
+    DeviceInfo
+    | where Timestamp > ago(lookback)
+    | extend Tags = tolower(tostring(column_ifexists("DeviceTags","")))
+    | extend IsCritical = case(
+        isempty(Tags), false,
+        array_length(set_intersect(split(Tags, ","), CriticalityBoostTags)) > 0, true,
+        false)
+    | summarize arg_max(Timestamp, IsCritical) by DeviceName;
+
+// Servers with "rare" vendor software
+let ServersWithThirdPartyApps = materialize(
+    DeviceNetworkEvents
+    | where Timestamp > ago(lookback)
+    | join kind=semi (server_list) on DeviceName
+    | where ActionType <> "ListeningConnectionCreated"
+    | where RemoteIPType !in ("Private","Loopback")
+           and not (RemoteIPType == "FourToSixMapping" and RemoteIP startswith "::ffff:")
+    | where isnotempty(InitiatingProcessVersionInfoCompanyName)
+    | summarize ServersPerCompany = dcount(DeviceName) by InitiatingProcessVersionInfoCompanyName
+    | where ServersPerCompany < ThirdPartyServerThreshold
+          and not( set_has_element(AllowedVendors, InitiatingProcessVersionInfoCompanyName) )
+    | join kind=inner (
+        DeviceNetworkEvents
+        | where Timestamp > ago(lookback)
+        | join kind=semi (server_list) on DeviceName
+        | where ActionType <> "ListeningConnectionCreated"
+        | where RemoteIPType !in ("Private","Loopback")
+               and not (RemoteIPType == "FourToSixMapping" and RemoteIP startswith "::ffff:")
+        | project DeviceName, InitiatingProcessVersionInfoCompanyName
+    ) on InitiatingProcessVersionInfoCompanyName
+    | summarize by DeviceName
+);
+
+// -------------------- New & Rare destinations (per server/IP/port) ----------
+let baseline = materialize(
+    DeviceNetworkEvents
+    | where Timestamp > ago(lookback)
+    | join kind=semi (ServersWithThirdPartyApps) on DeviceName
+    | where ActionType <> "ListeningConnectionCreated"
+    | where RemoteIPType !in ("Private","Loopback")
+           and not (RemoteIPType == "FourToSixMapping" and RemoteIP startswith "::ffff:")
+    | where isnotempty(RemoteIP)
+    | project Timestamp, DeviceName, RemoteIP, RemotePort,
+              InitiatingProcessFileName, InitiatingProcessAccountName,
+              InitiatingProcessSHA1, InitiatingProcessVersionInfoCompanyName
+    | summarize Count = count(),
+                starttime = min(Timestamp),
+                endtime   = max(Timestamp),
+                ProcNames = make_set(tolower(InitiatingProcessFileName), 8),
+                ProcSHA1s = make_set(InitiatingProcessSHA1, 8),
+                Accounts  = make_set(InitiatingProcessAccountName, 8),
+                Vendors   = make_set(InitiatingProcessVersionInfoCompanyName, 8)
+              by DeviceName, RemoteIP, RemotePort
+    | where array_length(AllowedDestIPs) == 0 or not( set_has_element(AllowedDestIPs, RemoteIP) )
+);
+
+// Destinations as table(RemoteIP)
+let Destinations =
+    baseline
+    | summarize by RemoteIP;
+
+let ip_prevalence =
+    DeviceNetworkEvents
+    | where Timestamp > ago(prevalenceWindow)
+    | join kind=semi (Destinations) on RemoteIP
+    | summarize Prevalence = dcount(DeviceId),
+                URLs = make_set(RemoteUrl, 64)
+              by RemoteIP;
+
+// process reputation (signer/publisher) by SHA1 — guard schema
+let ProcReputation =
+    DeviceFileCertificateInfo
+    | where Timestamp > ago(30d)
+    | extend Publisher       = tostring(coalesce(column_ifexists("Publisher",""), column_ifexists("Signer",""))),
+             SignatureStatus = tostring(coalesce(column_ifexists("SignatureStatus",""), column_ifexists("IsSigned","")))
+    | summarize arg_max(Timestamp, Publisher, SignatureStatus) by SHA1
+    | project SHA1, Publisher, SignatureStatus;
+
+// New & Rare with reputation and vendor filtering
+let NewRare =
+    baseline
+    | where starttime > ago(firstSeenWindow) // NEW
+    | lookup kind=leftouter ip_prevalence on RemoteIP // RARE
+    | where isempty(Prevalence) or Prevalence < RareIPMaxDevices
+    | extend PortIsCommonWeb = set_has_element(CommonWebPorts, RemotePort)
+    | extend ProcNameFirst = tostring(array_first(ProcNames)),
+             ProcSHA1First = tostring(array_first(ProcSHA1s))
+    | join kind=leftouter ProcReputation on $left.ProcSHA1First == $right.SHA1
+    | extend IsSigned = not(isempty(Publisher)),
+             IsTrustedPublisher = iif(IsSigned and set_has_element(AllowedPublishers, Publisher), true, false)
+    | where IsTrustedPublisher == false // keep unsigned or untrusted
+    // domain allowlist disabled (can add mv-expand version later)
+    | extend DomainMatchesAllow = false
+    | where not(DomainMatchesAllow)
+    | project DeviceName, RemoteIP, RemotePort, starttime, endtime, Count, Prevalence, URLs,
+              ProcNames, ProcSHA1s, Accounts, Vendors, ProcNameFirst, ProcSHA1First,
+              Publisher, SignatureStatus, IsSigned, IsTrustedPublisher, PortIsCommonWeb;
+
+// -------------------- Beaconing (event-level periodicity) -------------------
+let BeaconCandidates = materialize(
+    DeviceNetworkEvents
+    | where Timestamp between (ago(beaconStart)..ago(beaconEndOffset))
+    | join kind=semi (ServersWithThirdPartyApps) on DeviceName
+    | where RemoteIPType !in ("Reserved","Private","LinkLocal","Loopback")
+    | where isnotempty(RemoteIP) and RemoteIP != "0.0.0.0" and not(ipv4_is_private(RemoteIP))
+    | where ActionType in ("ConnectionSuccess","ConnectionRequest","ConnectionFailed","CsonnectionRequest","CsonnectionFailed")
+    | project Timestamp, DeviceId, DeviceName, RemoteIP, RemotePort,
+              Proc = tolower(InitiatingProcessFileName), ProcSHA1 = InitiatingProcessSHA1,
+              Account = InitiatingProcessAccountName, AccountDomain = InitiatingProcessAccountDomain
+    | summarize hint.strategy=shuffle make_set(Timestamp) by
+        DeviceId, DeviceName, Proc, ProcSHA1, Account, AccountDomain, RemoteIP, RemotePort
+    | extend evtCount = array_length(set_Timestamp)
+    | where evtCount > TotalEventsThresholdMin
+          and evtCount < toint(((totimespan(beaconStart) - totimespan(beaconEndOffset)) / TimeDeltaThresholdMin))
+    | project DeviceId, DeviceName, Proc, ProcSHA1, RemoteIP, RemotePort, Timestamp=array_sort_asc(set_Timestamp)
+    | mv-apply Timestamp to typeof(datetime) on
+      (
+        extend nextTimestamp = next(Timestamp, 1),
+               nextDev = next(DeviceName, 1), nextProc = next(Proc, 1),
+               nextIP = next(RemoteIP, 1), nextPort = next(RemotePort, 1)
+        | extend TimeDeltaInSeconds = datetime_diff('second', nextTimestamp, Timestamp)
+        | where nextDev == DeviceName and nextProc == Proc and nextIP == RemoteIP and nextPort == RemotePort
+        | summarize
+            min_Timestamp = min(Timestamp),
+            max_Timestamp = max(Timestamp),
+            Duration      = datetime_diff("second", max(Timestamp), min(Timestamp)),
+            percentiles(TimeDeltaInSeconds, 5, 25, 50, 75, 95),
+            TimeDeltaList = make_list(TimeDeltaInSeconds)
+          by DeviceId, DeviceName, Proc, ProcSHA1, RemoteIP, RemotePort
+        | extend (minDelta, minIdx, maxDelta, maxIdx, avgDelta, stdevDelta, varDelta) = series_stats(TimeDeltaList)
+        | extend JitterPct = (stdevDelta / avgDelta) * 100.0,
+                 SleepMin  = avgDelta - stdevDelta,
+                 SleepMax  = avgDelta + stdevDelta
+        | where JitterPct < JitterThresholdPct
+      )
+);
+
+let PotentialBeacons =
+    BeaconCandidates
+    | summarize dcount(DeviceId) by Proc, RemoteIP, RemotePort
+    | where dcount_DeviceId <= CompromisedDeviceCountMax
+    | join kind=inner BeaconCandidates on Proc, RemoteIP, RemotePort
+    | project-away *1;
+
+let ImpossibleBeacons =
+    PotentialBeacons
+    | extend outliers = series_outliers(TimeDeltaList)
+    | mv-expand TimeDeltaList, outliers to typeof(double)
+    | where outliers > OutlierThresholdMax or outliers < (-1 * OutlierCountMax)
+    | summarize ocount = count() by DeviceName, Proc, ProcSHA1, RemoteIP, RemotePort
+    | where ocount > OutlierCountMax;
+
+let Beacons_event =
+    PotentialBeacons
+    | join kind=leftantisemi ImpossibleBeacons on DeviceName, Proc, ProcSHA1, RemoteIP, RemotePort
+    | project DeviceName, RemoteIP, RemotePort,
+              Proc = tostring(Proc), ProcSHA1 = tostring(ProcSHA1),
+              BeaconMinTs = min_Timestamp, BeaconMaxTs = max_Timestamp,
+              JitterPct, avgDelta, SleepMin, SleepMax, Source = "event";
+
+// -------------------- AggregatedReport beaconing + port/process backfill ----
+let min_uniform_count = AggInlierStrengthPerDay * (aggLookback / 1d);
+
+let AggSeries =
+  DeviceNetworkEvents
+  | where Timestamp > ago(aggLookback)
+  | join kind=semi (ServersWithThirdPartyApps) on DeviceName
+  | where ActionType endswith "AggregatedReport"
+  | where ipv4_is_private(RemoteIP) == false
+  | extend ConnectionCount = toint(parse_json(AdditionalFields).uniqueEventsAggregated)
+  | project T = bin(Timestamp, 1h), DeviceName, RemoteIP, ConnectionCount
+  | sort by T asc
+  | summarize T_series = make_list(T), ConnCounts = make_list(ConnectionCount) by DeviceName, RemoteIP;
+
+let AggBeaconCore =
+  AggSeries
+  | extend anomalies = series_decompose_anomalies(ConnCounts, 1.5, -1),
+           series_stats(ConnCounts)
+  | mv-apply a = anomalies to typeof(int) on (
+      summarize inlier_hours = countif(a !in (-1, 1)), outlier_hours = countif(a in (-1, 1))
+    )
+  | where inlier_hours >= min_uniform_count and series_stats_ConnCounts_avg > MinAvgPerHour
+  | extend FirstConnection = T_series[0], LastConnection = T_series[-1],
+           AvgPerHour = toint(series_stats_ConnCounts_avg)
+  | project DeviceName, RemoteIP, BeaconMinTs = FirstConnection, BeaconMaxTs = LastConnection, AvgPerHour;
+
+// Backfill dominant port & process for (DeviceName, RemoteIP)
+let AggBackfill =
+  DeviceNetworkEvents
+  | where Timestamp > ago(aggLookback)
+  | join kind=semi (ServersWithThirdPartyApps) on DeviceName
+  | join kind=semi (AggBeaconCore | project RemoteIP) on RemoteIP
+  | where isnotempty(RemotePort) and isnotempty(InitiatingProcessFileName)
+  | project DeviceName, RemoteIP, RemotePort,
+            Proc = tolower(InitiatingProcessFileName), ProcSHA1 = InitiatingProcessSHA1
+  | summarize PortHits = count(), ProcHits = count() by DeviceName, RemoteIP, RemotePort, Proc, ProcSHA1
+  | summarize arg_max(PortHits, *) by DeviceName, RemoteIP  // pick dominant port/proc for this IP on host
+  | project DeviceName, RemoteIP, RemotePort, Proc, ProcSHA1;
+
+let Beacons_agg =
+  AggBeaconCore
+  | join kind=leftouter AggBackfill on DeviceName, RemoteIP
+  | project DeviceName, RemoteIP, RemotePort, Proc, ProcSHA1,
+            BeaconMinTs, BeaconMaxTs, JitterPct=real(null), avgDelta=real(null), SleepMin=real(null), SleepMax=real(null), Source="aggregated";
+
+// -------------------- Merge engines & intersect with New & Rare -------------
+let AnyBeacon =
+    (Beacons_event
+     | project DeviceName, RemoteIP, RemotePort, Proc, ProcSHA1, BeaconMinTs, BeaconMaxTs, JitterPct, avgDelta, SleepMin, SleepMax, Source)
+    | union
+    (Beacons_agg);
+
+NewRare
+| join kind=inner AnyBeacon on DeviceName, RemoteIP, RemotePort
+// Require process correlation: beacon process must be among baseline processes; SHA1 match if available
+| extend ProcMatch = set_has_element(ProcNames, tolower(Proc)),
+         ShaMatch = iif(isempty(ProcSHA1) or isempty(ProcSHA1First), bool(true), ProcSHA1 == ProcSHA1First)
+| where ProcMatch and ShaMatch
+// Device criticality join
+| join kind=leftouter DeviceCriticality on DeviceName
+| extend EventBeacon = (Source == "event"), AggBeacon = (Source == "aggregated")
+| summarize
+    starttime = any(starttime), endtime = any(endtime), Count = any(Count),
+    Prevalence = any(Prevalence), URLs = any(URLs),
+    ProcNames = any(ProcNames), ProcSHA1s = any(ProcSHA1s), Accounts = any(Accounts), Vendors = any(Vendors),
+    Proc = any(Proc), ProcSHA1 = any(ProcSHA1), ProcSHA1First = any(ProcSHA1First),
+    Publisher = any(Publisher), SignatureStatus = any(SignatureStatus), IsSigned = any(IsSigned),
+    PortIsCommonWeb = any(PortIsCommonWeb),
+    IsCritical = any(IsCritical),
+    BeaconMinTs = min(BeaconMinTs), BeaconMaxTs = max(BeaconMaxTs),
+    Jitters = make_set(JitterPct, 2), AvgDeltas = make_set(avgDelta, 2),
+    Sources = make_set(Source, 2)
+  by DeviceName, RemoteIP, RemotePort
+| extend EventBeacon = array_index_of(Sources, "event")      >= 0,
+         AggBeacon   = array_index_of(Sources, "aggregated") >= 0,
+         EnginesAgree = EventBeacon and AggBeacon,
+         JitterPct   = toreal(coalesce(tostring(set_if(Jitters, isnotnull(Jitters))[0]), "")),
+         AvgSleepSec = toreal(coalesce(tostring(set_if(AvgDeltas, isnotnull(AvgDeltas))[0]), ""))
+// Confidence: engine agreement + rarity + jitter + non-web + criticality
+| extend Confidence = case(
+      (EnginesAgree and (isnull(Prevalence) or Prevalence <= 2) and (isnull(JitterPct) or JitterPct < 20) and not(PortIsCommonWeb) and IsCritical), "High",
+      (EnginesAgree and (isnull(Prevalence) or Prevalence <= 2) and (isnull(JitterPct) or JitterPct < 20) ),                                         "High",
+      ((EventBeacon or AggBeacon) and (isnull(Prevalence) or Prevalence < RareIPMaxDevices) and (isnull(JitterPct) or JitterPct < 35)),              "Medium",
+      "Low"
+  )
+// Alert metadata & suppression
+| extend timestamp        = starttime,
+         HostCustomEntity = DeviceName,
+         FileCustomEntity = tostring(ProcSHA1First),
+         AccountCustomEntity = tostring(array_first(Accounts)),
+         IPCustomEntity   = RemoteIP,
+         SuppressionKey   = strcat(DeviceName, "|", RemoteIP, "|", RemotePort, "|", tostring(Proc))
+| extend Details = pack(
+    "RemoteIP", RemoteIP,
+    "RemotePort", RemotePort,
+    "FirstSeen(NewRare)", starttime,
+    "LastSeen(NewRare)", endtime,
+    "PrevalenceDevices(5d)", Prevalence,
+    "URLs", URLs,
+    "Proc", Proc,
+    "ProcSHA1", ProcSHA1,
+    "BaselineProcSHA1", ProcSHA1First,
+    "Publisher", Publisher,
+    "SignatureStatus", SignatureStatus,
+    "IsSigned", IsSigned,
+    "Vendors", Vendors,
+    "DeviceIsCritical", IsCritical,
+    "BeaconFirstSeen", BeaconMinTs,
+    "BeaconLastSeen", BeaconMaxTs,
+    "AvgSleepSec(event)", AvgSleepSec,
+    "JitterPct(event)", JitterPct,
+    "BeaconEngines", Sources
+)
+| project timestamp, DeviceName, RemoteIP, RemotePort, Confidence,
+          HostCustomEntity, FileCustomEntity, AccountCustomEntity, IPCustomEntity, SuppressionKey,
+          Details
+| order by Confidence desc, timestamp desc
+  QUERY
+
+  entity_mapping {
+    entity_type = "Host"
+    field_mapping {
+      identifier  = "FullName"
+      column_name = "HostCustomEntity"
+    }
+  }
+
+  entity_mapping {
+    entity_type = "IP"
+    field_mapping {
+      identifier  = "Address"
+      column_name = "IPCustomEntity"
+    }
+  }
+
+  entity_mapping {
+    entity_type = "Account"
+    field_mapping {
+      identifier  = "Name"
+      column_name = "AccountCustomEntity"
+    }
+  }
+
+  entity_mapping {
+    entity_type = "File"
+    field_mapping {
+      identifier  = "Sha1"
+      column_name = "FileCustomEntity"
+    }
+  }
+
+  custom_details = {
+    Confidence      = "Confidence"
+    SuppressionKey  = "SuppressionKey"
+    RemoteIP        = "RemoteIP"
+    RemotePort      = "RemotePort"
+    BeaconFirstSeen = "BeaconMinTs"
+    BeaconLastSeen  = "BeaconMaxTs"
+  }
+
+  event_grouping {
+    aggregation_method = "SingleAlert"
+  }
+
+  incident_configuration {
+    create_incident = true
+    grouping {
+      enabled                  = true
+      lookback_duration        = "P14D"
+      reopen_closed_incidents  = true
+      matching_method          = "Selected"
+      group_by_entities        = ["Host", "IP", "Account"]
+      group_by_custom_details  = ["SuppressionKey"]
+    }
+  }
+}
 #name                       = "NOBELIUM IOCs related to FoggyWeb backdoor"
 #log_analytics_workspace_id = azurerm_log_analytics_workspace.Log_Analytics_WorkSpace.id
 #alert_rule_template_guid   = "c37711a4-5f44-4472-8afc-0679bc0ef966"
